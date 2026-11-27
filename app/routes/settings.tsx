@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
 
-import { Badge, Button, Input, Loader, useKumoToastManager } from "@cloudflare/kumo";
+import { Badge, Button, Input, Loader, Switch, useKumoToastManager } from "@cloudflare/kumo";
 import { RobotIcon, ArrowCounterClockwiseIcon } from "@phosphor-icons/react";
 import { useEffect, useState } from "react";
 import { useParams } from "react-router";
@@ -20,12 +20,14 @@ export default function SettingsRoute() {
 
 	const [displayName, setDisplayName] = useState("");
 	const [agentPrompt, setAgentPrompt] = useState("");
+	const [autoDraft, setAutoDraft] = useState(false);
 	const [isSaving, setIsSaving] = useState(false);
 
 	useEffect(() => {
 		if (mailbox) {
 			setDisplayName(mailbox.settings?.fromName || mailbox.name || "");
 			setAgentPrompt(mailbox.settings?.agentSystemPrompt || "");
+			setAutoDraft(mailbox.settings?.autoDraft?.enabled === true);
 		}
 	}, [mailbox]);
 
@@ -36,6 +38,7 @@ export default function SettingsRoute() {
 			...mailbox.settings,
 			fromName: displayName,
 			agentSystemPrompt: agentPrompt.trim() || undefined,
+			autoDraft: { enabled: autoDraft },
 		};
 		try {
 			await updateMailboxMutation.mutateAsync({ mailboxId, settings });
@@ -108,6 +111,17 @@ export default function SettingsRoute() {
 								Reset to default
 							</Button>
 						)}
+					</div>
+					<div className="mb-4">
+						<Switch
+							label="Draft a reply to every new email"
+							checked={autoDraft}
+							onCheckedChange={setAutoDraft}
+						/>
+						<p className="text-xs text-kumo-subtle mt-1">
+							Drafts are saved to Drafts and never sent without you. Each draft uses
+							Workers AI, including for spam.
+						</p>
 					</div>
 					<p className="text-xs text-kumo-subtle mb-3">
 						Customize how the AI agent behaves for this mailbox.

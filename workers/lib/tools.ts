@@ -28,6 +28,7 @@ import {
 } from "./email-helpers";
 import { verifyDraft } from "./ai";
 import { sendEmail } from "../email-sender";
+import { deleteEmailBlobs } from "./attachments";
 import { Folders } from "../../shared/folders";
 import type { Env } from "../types";
 
@@ -385,6 +386,7 @@ export async function toolDeleteEmail(
 	if (result === null) {
 		return { error: "Email not found", emailId };
 	}
+	await deleteEmailBlobs(env.BUCKET, mailboxId, emailId, result);
 	return { status: "deleted", emailId };
 }
 

@@ -19,6 +19,29 @@ export interface StoredAttachment {
 }
 
 /**
+ * R2 key for the original message, exactly as it was received.
+ * Only inbound messages have one; sent messages are built by Email Service.
+ */
+export function rawMessageKey(mailboxId: string, emailId: string): string {
+	return `messages/${mailboxId}/${emailId}.eml`;
+}
+
+/**
+ * Delete everything an email has in R2: its attachments and its original message.
+ */
+export async function deleteEmailBlobs(
+	bucket: Env["BUCKET"],
+	mailboxId: string,
+	emailId: string,
+	attachments: { id: string; filename: string }[],
+): Promise<void> {
+	await bucket.delete([
+		rawMessageKey(mailboxId, emailId),
+		...attachments.map((att) => `attachments/${emailId}/${att.id}/${att.filename}`),
+	]);
+}
+
+/**
  * Store base64-encoded attachments to R2 and return metadata for the DO.
  */
 export async function storeAttachments(

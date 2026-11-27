@@ -7,7 +7,7 @@ import { cors } from "hono/cors";
 import PostalMime from "postal-mime";
 import { z } from "zod";
 import { sendEmail } from "./email-sender";
-import { storeAttachments, type StoredAttachment } from "./lib/attachments";
+import { storeAttachments, deleteEmailBlobs, rawMessageKey, type StoredAttachment } from "./lib/attachments";
 import {
 	validateSender,
 	SenderValidationError,
@@ -108,7 +108,7 @@ app.post("/api/v1/mailboxes", async (c) => {
 	}
 	const key = `mailboxes/${email}.json`;
 	if (await c.env.BUCKET.head(key)) return c.json({ error: "Mailbox already exists" }, 409);
-	const defaultSettings = { fromName: name, forwarding: { enabled: false, email: "" }, signature: { enabled: false, text: "" }, autoReply: { enabled: false, subject: "", message: "" } };
+	const defaultSettings = { fromName: name, forwarding: { enabled: false, email: "" }, signature: { enabled: false, text: "" }, autoReply: { enabled: false, subject: "", message: "" }, autoDraft: { enabled: false } };
 	const finalSettings = { ...defaultSettings, ...settings };
 	await c.env.BUCKET.put(key, JSON.stringify(finalSettings));
 	const stub = c.env.MAILBOX.get(c.env.MAILBOX.idFromName(email));
@@ -245,8 +245,21 @@ app.delete("/api/v1/mailboxes/:mailboxId/emails/:id", async (c: AppContext) => {
 	const id = c.req.param("id")!;
 	const attachments = await c.var.mailboxStub.deleteEmail(id);
 	if (attachments === null) return c.json({ error: "Not found" }, 404);
-	if (attachments.length > 0) await c.env.BUCKET.delete(attachments.map((att: any) => `attachments/${id}/${att.id}/${att.filename}`));
+	await deleteEmailBlobs(c.env.BUCKET, c.req.param("mailboxId")!, id, attachments);
 	return c.body(null, 204);
+});
+
+// The original message exactly as it was received (inbound mail only).
+app.get("/api/v1/mailboxes/:mailboxId/emails/:id/raw", async (c: AppContext) => {
+	const id = c.req.param("id")!;
+	const obj = await c.env.BUCKET.get(rawMessageKey(c.req.param("mailboxId")!, id));
+	if (!obj) return c.json({ error: "Original message not stored for this email" }, 404);
+	return new Response(obj.body, {
+		headers: {
+			"Content-Type": "message/rfc822",
+			"Content-Disposition": `attachment; filename="${id}.eml"`,
+		},
+	});
 });
 
 app.post("/api/v1/mailboxes/:mailboxId/emails/:id/move", async (c: AppContext) => {
@@ -345,26 +358,41 @@ async function streamToArrayBuffer(stream: ReadableStream, streamSize: number) {
 	return result;
 }
 
-async function receiveEmail(event: { raw: ReadableStream; rawSize: number }, env: Env, ctx: ExecutionContext) {
-	const rawEmail = await streamToArrayBuffer(event.raw, event.rawSize);
-	const parsedEmail = await new PostalMime().parse(rawEmail);
+type InboundEmail = Pick<ForwardableEmailMessage, "to" | "raw" | "rawSize" | "setReject">;
 
-	if (!parsedEmail.to?.length || !parsedEmail.to[0].address) throw new Error("received email with empty to");
+async function receiveEmail(message: InboundEmail, env: Env, ctx: ExecutionContext) {
+	// Deliver to the envelope recipient: the address Cloudflare is delivering this
+	// copy to. The To: header can't be used for this, because it doesn't contain
+	// your address when you're CC'd, BCC'd, or receiving through a mailing list.
+	const mailboxId = message.to.toLowerCase();
 
+	// Unknown addresses are rejected during the SMTP conversation, so the sender
+	// gets a bounce instead of the message silently disappearing.
 	const allowedAddresses = ((env.EMAIL_ADDRESSES ?? []) as string[]).map((a) => a.toLowerCase());
-	const allRecipients = parsedEmail.to.map((t) => t.address?.toLowerCase()).filter(Boolean) as string[];
+	if (allowedAddresses.length > 0 && !allowedAddresses.includes(mailboxId)) {
+		message.setReject("Mailbox does not exist");
+		return;
+	}
+	const mailboxSettings = await env.BUCKET.get(`mailboxes/${mailboxId}.json`);
+	if (!mailboxSettings) {
+		message.setReject("Mailbox does not exist");
+		return;
+	}
+	const settings = await mailboxSettings.json<{ autoDraft?: { enabled?: boolean } }>();
+
+	const rawEmail = await streamToArrayBuffer(message.raw, message.rawSize);
+	const messageId = crypto.randomUUID();
+
+	// Keep the original message byte-for-byte, so backups are real .eml files and
+	// an IMAP server can serve exactly what was received.
+	await env.BUCKET.put(rawMessageKey(mailboxId, messageId), rawEmail, {
+		httpMetadata: { contentType: "message/rfc822" },
+	});
+
+	const parsedEmail = await new PostalMime().parse(rawEmail);
+	const allRecipients = (parsedEmail.to || []).map((t) => t.address?.toLowerCase()).filter(Boolean) as string[];
 	const ccRecipients = (parsedEmail.cc || []).map((e) => e.address?.toLowerCase()).filter(Boolean) as string[];
 	const bccRecipients = (parsedEmail.bcc || []).map((e) => e.address?.toLowerCase()).filter(Boolean) as string[];
-
-	let mailboxId: string | undefined;
-	if (allowedAddresses.length > 0) {
-		mailboxId = allRecipients.find((addr) => allowedAddresses.includes(addr));
-		if (!mailboxId) { console.log(`Ignoring email: no recipient matches EMAIL_ADDRESSES.`); return; }
-	} else { mailboxId = allRecipients[0]; }
-	if (!mailboxId) throw new Error("received email with no valid recipient address");
-
-	const messageId = crypto.randomUUID();
-	if (!(await env.BUCKET.head(`mailboxes/${mailboxId}.json`))) { console.log(`Ignoring email for ${mailboxId}: mailbox does not exist`); return; }
 
 	const stub = env.MAILBOX.get(env.MAILBOX.idFromName(mailboxId));
 
@@ -394,13 +422,17 @@ async function receiveEmail(event: { raw: ReadableStream; rawSize: number }, env
 
 	await stub.createEmail(Folders.INBOX, {
 		id: messageId, subject: parsedEmail.subject || "",
-		sender: (parsedEmail.from?.address || "").toLowerCase(), recipient: allRecipients.join(", "),
+		sender: (parsedEmail.from?.address || "").toLowerCase(), recipient: allRecipients.join(", ") || mailboxId,
 		cc: ccRecipients.join(", ") || null, bcc: bccRecipients.join(", ") || null,
 		date: new Date().toISOString(), // uses receive time, not the email's Date header
 		body: parsedEmail.html || parsedEmail.text || "",
 		in_reply_to: inReplyTo, email_references: emailReferences.length > 0 ? JSON.stringify(emailReferences) : null,
 		thread_id: threadId, message_id: originalMessageId, raw_headers: JSON.stringify(parsedEmail.headers),
 	}, attachmentData);
+
+	// AI-drafted replies are opt-in per mailbox (Settings). Left on, every inbound
+	// message, spam included, would use Workers AI.
+	if (settings.autoDraft?.enabled !== true) return;
 
 	const agentStub = env.EMAIL_AGENT.get(env.EMAIL_AGENT.idFromName(mailboxId));
 	ctx.waitUntil(agentStub.fetch(new Request("https://agents/onNewEmail", {

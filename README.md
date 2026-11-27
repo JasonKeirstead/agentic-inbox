@@ -12,6 +12,12 @@ An **AI-powered Email Agent** can read your inbox, search conversations, and dra
 
 Read the blog post to learn more about Cloudflare Email Service and how to use it with the Agents SDK, MCP, and from the Wrangler CLI: [Email for Agents](https://blog.cloudflare.com/email-for-agents/).
 
+## Changes in this fork
+
+- **Mail is delivered to the address it was sent to.** Upstream picks the mailbox from the first `To:` header address, so mail where you were CC'd, BCC'd, or received through a mailing list was silently discarded. This fork uses the envelope recipient and rejects mail for addresses without a mailbox, so the sender gets a bounce.
+- **The original message is kept.** Every inbound message is saved to R2 as-is at `messages/<mailbox>/<email id>.eml`, and can be downloaded from `GET /api/v1/mailboxes/:mailboxId/emails/:id/raw`. It is deleted along with the email.
+- **AI-drafted replies are off by default.** Turn them on per mailbox in Settings. Existing mailboxes without the setting are treated as off.
+
 ## How to setup
 
 **Important**: Clicking the 'Deploy to Cloudflare' button is only one part of the setup. You must follow the **After deploying** steps as well. For a full step-by-step guide with screenshots, refer to this comment: 
